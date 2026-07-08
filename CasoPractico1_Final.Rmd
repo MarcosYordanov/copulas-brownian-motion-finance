@@ -1,0 +1,839 @@
+---
+title: 'Caso práctico 1: Modelización mediante cópulas'
+author:
+- Nasim El Arifi Ahmed
+- Jose Francisco Rabasco Burillo
+- Marcos Yordanov Marín
+date: "`r format(Sys.time(), '%d de %B, %Y')`"
+output:
+  html_document:
+    theme: flatly
+    highlight: tango
+    toc: true
+    toc_float:
+      collapsed: false
+      smooth_scroll: true
+    code_folding: show
+  pdf_document:
+    latex_engine: xelatex
+subtitle: Análisis de Dependencia Multivariante en Mercados Financieros
+---
+
+# 1. Introducción y Selección de Datos
+
+## 1.1. Descripción del Caso
+
+La tarea consiste en modelizar la estructura de dependencia de una cartera de activos financieros. Para ello, seguiremos la metodología de descomposición de Sklar: primero modelizaremos las distribuciones marginales de cada activo y, posteriormente, su estructura de dependencia mediante cópulas tipo Vine para acabar haciendo una evaluación del ajuste.
+
+## 1.2. Carga de Datos
+
+Hemos seleccionado una cartera diversificada compuesta por 4 activos de gran capitalización de diferentes sectores (Tecnológico, Financiero y Energía) durante el periodo 2019-Actualidad.
+
+**Activos seleccionados:**
+
+-   **AAPL (Apple):** Sector Tecnológico.
+
+-   **MSFT (Microsoft):** Sector Tecnológico.
+
+-   **JPM (JPMorgan Chase):** Sector Bancario.
+
+-   **XOM (Exxon Mobil):** Sector Energía.
+
+Para el análisis estadístico, no es viable trabajar con las series de precios brutos debido a su naturaleza no estacionaria y a la presencia de tendencias estocásticas. Por ello, transformamos los datos a **rendimientos logarítmicos diarios** ($r_t$):\
+
+$r_t = \ln\left(\frac{P_t}{P_{t-1}}\right)$
+
+Esta transformación ofrece dos ventajas para el modelado con cópulas:
+
+1.  **Estacionariedad:** Elimina la tendencia de los precios, generando una serie con media constante cercana a cero.
+
+2.  **Soporte Real:** Mientras que los precios son estrictamente positivos ($R^+$), los rendimientos logarítmicos tienen soporte en toda la recta real ($R$), lo cual es un requisito teórico para ajustar distribuciones marginales como la Normal o la t-Student.
+
+```{r}
+library(quantmod)
+
+# Definimos los tickers
+tickers <- c("AAPL", "MSFT", "JPM", "XOM")
+
+# Descargamos precios diarios desde Yahoo Finance
+data_list <- lapply(tickers, function(sym) {
+  data <- getSymbols(sym, src = "yahoo",
+                     from = "2019-01-01",
+                     to = Sys.Date(),
+                     auto.assign = FALSE)
+  `colnames<-`(Cl(data), sym)   # Nos quedamos solo con el precio de cierre
+})
+
+# Combinamos todos los precios en un único objeto 
+prices <- do.call(merge, data_list)
+prices <- na.omit(prices) #quitamos los na(no deben haber) por si acaso
+
+# Calculamos los rendimientos logarítmicos:
+#    r_t = ln(P_t) - ln(P_{t-1})
+returns <- diff(log(prices))
+returns <- na.omit(returns) #idem, por si acaso
+
+# Convertimos a data.frame para análisis posterior
+returns_df <- data.frame(Date = index(returns), coredata(returns))
+
+# Datos numéricos sin la columna de fecha
+datos_num <- returns_df[, -1]
+head(datos_num)
+```
+
+```{r}
+sum(is.na(returns_df)) # Debería dar 0
+sum(is.infinite(as.matrix(returns_df))) # Debería dar 0
+```
+
+# 2. Análisis Exploratorio
+
+### **2.1. Presentación de los datos**
+
+En primer lugar, examinamos la estructura y contenido de los datos de rendimientos logarítmicos diarios de los cuatro activos seleccionados.
+
+```{r}
+# Estructura del dataset
+str(datos_num)
+
+# Resumen estadístico
+summary(datos_num)
+```
+
+**Medias muy cercanas a cero:** típico en rendimientos diarios, indicando que no hay tendencia marcada.
+
+**Rangos amplios (min y max):** se observan algunos **eventos extremos**, especialmente en JPM (-16% a +16%) y MSFT (-16% a +13%), lo que sugiere **colas pesadas**. Esto es importante para ajustar cópulas que capturen dependencias en colas.
+
+**Cuartiles:** los cuartiles están centrados alrededor de cero, con pequeños valores negativos y positivos. Refuerza la idea de **rendimientos centrados y volátiles**.
+
+### **2.2. Visualización univariante**
+
+Para cada activo, visualizamos la distribución de los rendimientos logarítmicos mediante **densidades** y **boxplots** para detectar colas y outliers.
+
+```{r}
+library(ggplot2)
+library(reshape2)
+
+# Convertimos a formato largo para ggplot
+datos_long <- melt(datos_num)
+
+# Densidad por activo
+ggplot(datos_long, aes(x = value, fill = variable)) +
+  geom_density(alpha = 0.5) +
+  facet_wrap(~variable, scales = "free") +
+  theme_minimal() +
+  labs(title = "Distribuciones de Rendimientos Logarítmicos", x = "Rendimiento", y = "Densidad")
+
+# Boxplot por activo
+ggplot(datos_long, aes(x = variable, y = value, fill = variable)) +
+  geom_boxplot() +
+  theme_minimal() +
+  labs(title = "Boxplot de Rendimientos Logarítmicos", x = "Activo", y = "Rendimiento")
+
+```
+
+Observamos que los picos son muy altos y las colas se extienden más que en una campana de Gauss perfecta. Las distribuciones tienen una forma leptocúrtica (pico alto y colas gordas).
+
+Esto indica que una distribución Normal multivariante clásica subestimaría el riesgo. Los eventos "extremos" (ganancias o pérdidas grandes) ocurren con más frecuencia de lo que predice la normalidad. **Esta es la justificación perfecta para usar Cópulas**, ya que estas permiten modelar esas colas pesadas por separado.
+
+![](https://lssq-consulting.com/wp-content/uploads/imagen10.jpg){width="434"}
+
+### **2.3. Visualización Multivariante**
+
+Antes de ajustar modelos, visualizamos la dependencia empírica. Usamos la **Tau de Kendall** ya que es una medida de dependencia basada en rangos, invariante a transformaciones monótonas y más robusta que la correlación lineal de Pearson para el ajuste de cópulas.
+
+En otras palabras: La Tau de Kendall responde a la pregunta: *"Cuando la variable X sube, ¿cuál es la probabilidad de que la variable Y también suba?"*
+
+El cálculo no se basa en los valores numéricos exactos (medias o varianzas), sino en la comparación de pares de observaciones. Dados dos puntos $(x_i, y_i)$ y $(x_j, y_j)$, clasificamos su relación como:
+
+-   **Par Concordante:** Si el orden es el mismo en ambas variables.
+
+    -   Ejemplo: $(x_i > x_j)$ Y $(y_i > y_j)$. *Ambos suben.*
+
+-   **Par Discordante:** Si el orden se invierte.
+
+    -   Ejemplo: $(x_i > x_j)$ pero $(y_i < y_j)$. *Uno sube y el otro baja.*
+
+El coeficiente $\tau$ oscila entre **-1 y 1**:
+
+-   $\tau = 1$: Concordancia perfecta.
+
+-   $\tau = -1$: Discordancia perfecta.
+
+-   $\tau = 0$: Independencia.
+
+> **Nota Importante sobre la escala:** La Tau de Kendall suele arrojar valores numéricos **más bajos** que la correlación de Pearson para la misma fuerza de dependencia. Un $\tau = 0.5$ indica una dependencia muy fuerte (a menudo equivalente a un Pearson de $\approx 0.7$).
+
+Existe una relación matemática directa entre la Tau de Kendall y el parámetro $\theta$ de muchas familias de cópulas.
+
+```{r}
+library(GGally)    
+library(ggplot2) 
+
+# Gráfico de pares con correlación de Kendall
+ggpairs(datos_num, 
+        upper = list(continuous = wrap("cor", method = "kendall")),
+        lower = list(continuous = "points"),
+        title = "Matriz de Dispersión y Tau de Kendall", 
+        progress = FALSE)
+
+```
+
+Al analizar la matriz de dispersión y los coeficientes de concordancia obtenidos, destacamos lo siguiente:
+
+1.  **Análisis del Coeficiente Tau de Kendall (0.476):**
+
+    Observamos que el valor más alto de dependencia es $\tau = 0.476$, correspondiente al par formado por **AAPL y MSFT** (Variables 1 y 2).
+
+    Este valor indica una **dependencia positiva moderada-alta**. Esto indica que existe una fuerte probabilidad de concordancia: cuando Apple tiene un día bueno, es muy probable que Microsoft también lo tenga. Esto es coherente económicamente, ya que ambas pertenecen al **mismo sector tecnológico**, compartiendo **factores de riesgo comunes**.
+
+2.  **Comparación Sectorial:**
+
+    Las dependencias del sector tecnológico con respecto a los sectores financieros y energéticos son notablemente menores, reduciendose prácticamente a la mitad con el financiero y a un cuarto con el energético. Sin embargo, si que observamos un aumento entre el sector financiero y energético, algo muy lógico si consideramos que ambos son los motores de la economía global.
+
+    Deducimos que la estructura de dependencia no es homogénea, es decir, el mercado no es uniforme. Las acciones no se mueven todas a la vez; **existen clústeres sectoriales claros,** tal y como esparábamos. Esto justifica el uso de modelos **Vine Cópula**, que son capaces de capturar estas jerarquías (primero unen lo más fuerte, luego lo débil), a diferencia de una cópula simétrica simple que intentaría promediar todo.
+
+**Evidencia Visual de Dependencia de Cola (Scatterplots):**
+
+Si observamos los gráficos de puntos, especialmente el cruce entre las variables AAPL y MSFT, vemos que la nube de puntos no es redonda, sino que se estira a lo largo de la diagonal. Destacamos la aglomeración de puntos en la **esquina inferior izquierda**. No es muy fácil de visualizar, pero podemos darnos cuenta de que los puntos están un poco más "pegados" a esa diagonal que imaginamos en la parte inferior izquierda que en la parte superior derecha. Esto sugiere que la dependencia se intensifica en las caídas.
+
+# 3. Ajuste de Distribuciones Marginales
+
+Siguiendo el Teorema de Sklar, primero debemos entender el comportamiento individual. En finanzas, los rendimientos suelen presentar **colas pesadas** (leptocurtosis), lo cual ya hemos comprobado.
+
+Necesitamos trabajar con datos que sean aproximadamente **independientes e idénticamente distribuidos (i.i.d.)**. Sin embargo, los rendimientos financieros presentan **leptocurtosis** y **dependencia temporal** (la variación de un dia depende de la variación del dia anterior), por lo que los datos brutos no cumplen directamente este requisito.
+
+Para superar esto, ajustamos un modelo **gjrGARCH(1,1)** a cada serie de rendimientos, evaluando cuatro distribuciones distintas para el término de error: **Normal, t-Student, Skew-t y GED**. La selección del mejor modelo se realiza usando el **Criterio de Información Bayesiano (BIC) y AIC**, lo que nos permite equilibrar la calidad del ajuste con la simplicidad del modelo.
+
+La metodología adoptada responde a tres necesidades técnicas fundamentales:
+
+1.  **Captura de Asimetría (efecto palanca):** A diferencia del GARCH estándar, el modelo gjrGARCH entiende que los mercados no reaccionan igual a las buenas y a las malas noticias. Captura el hecho de que la volatilidad se dispara con más fuerza cuando hay caídas (pánico) que cuando hay subidas, un fenómeno conocido como "efecto palanca".
+
+2.  **Cumplimiento de los supuestos de Sklar:** Al filtrar la dependencia temporal, transformamos los rendimientos brutos $R_t$ en **residuos estandarizados** $Z_t$. Estos residuos se comportan como **ruido blanco**, cumpliendo la condición de independencia que requiere la modelización mediante cópulas.
+
+3.  **Simplicidad y eficiencia (parsimonia):** La elección del orden (1,1) se basa en la literatura econométrica (**Hansen & Lunde, 2005**), que demuestra que este modelo captura adecuadamente la memoria de la volatilidad sin incurrir en problemas de sobreajuste o dificultades de convergencia propias de órdenes superiores.
+
+En el contexto de series temporales y modelos GARCH, una **innovación** es simplemente la **información nueva** o la **sorpresa** que llega al mercado en ese momento exacto.
+
+Matemáticamente, cuando descomponemos el retorno de un activo ($R_t$) en un modelo GARCH, se ve así:
+
+$$
+R_t = \underbrace{\mu}_{\text{Lo esperado}} + \underbrace{\sigma_t}_{\text{Volatilidad}} \times \underbrace{Z_t}_{\text{Innovación}}
+$$
+
+-   $\mu$ (Media): Lo que se esperaba ganar (promedio).
+-   $\sigma_t$ (Volatilidad): Cuánto "miedo" o movimiento hay en el mercado ese día.
+-   $Z_t$ (La Innovación): Es el **residuo estandarizado**. Es la parte puramente aleatoria. Se usa para enfatizar que ese residuo representa **nueva información** entrando al sistema financiero
+
+La selección de las distribuciones para el término de error $Z_t$ es crítica. Seleccionamos las familias (**Normal, t-Student, Skew-t y GED**) porque son capaces de capturar los 'Hechos Estilizados' de los mercados (como las colas pesadas y la asimetría). Se descartaron otras familias de distribuciones (como Gamma, Exponencial o Beta) por no estar definidas en el dominio de los números reales negativos, una condición necesaria para modelar innovaciones de retornos que oscilan alrededor de cero y por tanto pueden ser negativos.
+
+1.  **Distribución Normal (Gaussiana):** Se incluye en principio como **modelo de referencia (benchmark)**. Dado el exceso de curtosis observado en el análisis exploratorio, esperamos que esta distribución sea rechazada por los criterios de información.
+
+2.  **t-Student:** Seleccionada específicamente por su capacidad para modelar **colas pesadas (leptocurtosis)**. A diferencia de la Normal, la t-Student posee un parámetro adicional (grados de libertad, $\nu$) que permite asignar mayor probabilidad a los eventos extremos, característica fundamental en la gestión de riesgos.
+
+3.  **Skew-t (t-Student Asimétrica):** Es la candidata a priori más fuerte. Combina la capacidad de capturar colas pesadas de la t-Student con un parámetro de asimetría ($\xi$). Esto es crucial en finanzas para capturar el sesgo negativo, donde las grandes pérdidas son más probables que las grandes ganancias. Es la única capaz de reconocer que una caída del 5% es mas probable que una subida del 5%.
+
+4.  **GED (Distribución de Error Generalizado):** Se incluye por su flexibilidad paramétrica para modelar la forma de la distribución alrededor de la media ("picudez"). Permite capturar comportamientos que van desde una distribución Normal hasta una de Laplace (doble exponencial), ofreciendo una alternativa robusta en caso de que la curtosis no se ajuste perfectamente a una t-Student.
+
+```{r}
+library(rugarch)
+# Definir las distribuciones que vamos a comparar
+distribuciones_a_probar <- c("norm", "std", "sstd", "ged") 
+
+spec_base <- ugarchspec(
+  mean.model = list(armaOrder = c(0, 0)),  #Media constante (o cero)
+  variance.model = list(model = "gjrGARCH", garchOrder = c(1, 1)) #Varianza asimétrica para capturar efecto palanca
+
+)
+```
+
+Creamos las estructuras para guardar los resultados. Necesitamos dos cosas: una lista para los modelos completos y una matriz para los residuos que usaremos en la cópula.
+
+```{r}
+modelos_finales <- list()  # Guardará el objeto fit completo del mejor modelo
+residuos_std <- matrix(NA, nrow = nrow(datos_num), ncol = ncol(datos_num)) # Matriz Z_t
+colnames(residuos_std) <- names(datos_num)
+rownames(residuos_std) <- rownames(datos_num)
+
+activos <- names(datos_num)
+```
+
+Para cada activo, probamos las 4 distribuciones y buscamos cuál tiene el BIC más bajo (mejor ajuste con menos complejidad).
+
+```{r}
+# (RECORRE CADA ACTIVO)
+for (activo in activos) {
+  
+  # Datos del activo actual
+  datos_activo <- datos_num[, activo]
+  
+  # Variables temporales
+  mejor_bic <- Inf
+  mejor_modelo <- NULL
+  mejor_dist <- ""
+  
+  #probamos cada distrib
+  for (dist in distribuciones_a_probar) {
+    
+    # Configuramos la distribución actual
+    spec_actual <- spec_base
+    spec_actual@model$distribution.model <- dist
+    
+    # Intentamos ajustar el modelo
+    fit <- try(ugarchfit(spec = spec_actual, data = datos_activo, solver = 'hybrid'), silent = TRUE)
+    
+    if (class(fit) != "try-error" && convergence(fit) == 0) {
+      
+      # Calculamos el BIC
+      bic_actual <- infocriteria(fit)[2] 
+      
+      # Si este BIC es menor que el que teníamos, es el nuevo ganador
+      if (bic_actual < mejor_bic) {
+        mejor_bic <- bic_actual
+        mejor_modelo <- fit
+        mejor_dist <- dist
+      }
+    }
+  } 
+  
+  # GUARDADO DE RESULTADOS DEL ACTIVO
+  if (!is.null(mejor_modelo)) {
+    modelos_finales[[activo]] <- mejor_modelo
+    
+    # IMPORTANTE: standardize = TRUE limpia la volatilidad.
+    residuos_std[, activo] <- as.numeric(residuals(mejor_modelo, standardize = TRUE))
+    
+    cat(paste("Activo:", activo, "| Ganador:", mejor_dist, "| BIC:", round(mejor_bic, 2), "- OK\n"))
+    
+  } else {
+    cat(paste("No se pudo ajustar ningún modelo para", activo, "\n"))
+  }
+}
+
+print("PROCESO FINALIZADO")
+# Ahora 'residuos_std' contiene los datos limpios listos para las Cópulas.
+```
+
+```{r}
+# teniendo en cuenta solo AIC
+for (activo in activos) {
+  
+  datos_activo <- datos_num[, activo]
+  
+  mejor_aic <- Inf 
+  mejor_modelo <- NULL
+  mejor_dist <- ""
+  
+  for (dist in distribuciones_a_probar) {
+    
+    spec_actual <- spec_base
+    spec_actual@model$distribution.model <- dist
+    
+    fit <- try(ugarchfit(spec = spec_actual, data = datos_activo, solver = 'hybrid'), silent = TRUE)
+    
+    if (class(fit) != "try-error" && convergence(fit) == 0) {
+      
+      aic_actual <- infocriteria(fit)[1] 
+      
+      if (aic_actual < mejor_aic) {
+        mejor_aic <- aic_actual
+        mejor_modelo <- fit
+        mejor_dist <- dist
+      }
+    }
+  } 
+  
+  if (!is.null(mejor_modelo)) {
+    modelos_finales[[activo]] <- mejor_modelo
+    residuos_std[, activo] <- as.numeric(residuals(mejor_modelo, standardize = TRUE))
+    
+    cat(paste("Activo:", activo, "| Ganador:", mejor_dist, "| AIC:", round(mejor_aic, 2), "- OK\n"))
+    
+  } else {
+    cat(paste("No se pudo ajustar ningún modelo para", activo, "\n"))
+  }
+}
+
+print("PROCESO CON AIC FINALIZADO")
+```
+
+Verificamos con Q-Q plot
+
+```{r}
+par(mfrow=c(2,2)) 
+
+# Comparamos AAPL (Rendimientos vs Residuos)
+qqnorm(datos_num[,"AAPL"], main="AAPL: Rendimientos Brutos", col="red")
+qqline(datos_num[,"AAPL"])
+
+qqnorm(residuos_std[,"AAPL"], main="AAPL: Residuos GARCH", col="blue")
+qqline(residuos_std[,"AAPL"])
+
+# Comparamos MSFT
+qqnorm(datos_num[,"MSFT"], main="MSFT: Rendimientos Brutos", col="red")
+qqline(datos_num[,"MSFT"])
+
+qqnorm(residuos_std[,"MSFT"], main="MSFT: Residuos GARCH", col="blue")
+qqline(residuos_std[,"MSFT"])
+
+par(mfrow=c(1,1))
+```
+
+En los gráficos de la izquierda, los puntos rojos (rendimientos brutos) dibujan una marcada forma de 'S', desviándose un poco más de la diagonal en los extremos que los puntos azules (residuos estandarizados).
+
+Ambos criterios de información seleccionan la distribución **Normal** para las innovaciones de todos los activos. Aunque visualmente apreciamos ligeras colas, tanto BIC como AIC determina que añadir parámetros adicionales (como en la t-Student) no aportaba una mejora suficiente en el ajuste global para justificar la pérdida de parsimonia. Aceptamos, por tanto, la aproximación Gaussiana para las marginales.
+
+### Verificación de Ruido Blanco (Test de Ljung-Box)
+
+El requisito más crítico del Teorema de Sklar el la **independencia (i.i.d.)**. Para confirmar que el modelo gjrGARCH ha eliminado exitosamente la dependencia temporal ("limpiado" los datos), analizamos los residuos mediante el **Test de Ljung-Box** en dos dimensiones:
+
+1.  **Sobre los residuos (**$Z_t$): Para descartar autocorrelación lineal (dependencia en la media).
+
+2.  **Sobre los residuos al cuadrado (**$Z_t^2$): Para descartar efectos ARCH (dependencia en la volatilidad).
+
+La hipótesis nula ($H_0$) es que **los datos son independientes (Ruido Blanco)**. Buscamos, por tanto, **p-valores altos (\> 0.05)** para no rechazar esta hipótesis.
+
+```{r}
+
+# Tabla para guardar resultados del test
+validacion_ruido <- data.frame(
+  Activo = character(),
+  LjungBox_Residuos_Pval = numeric(), # Test de independencia lineal
+  LjungBox_Cuadrados_Pval = numeric(), # Test de independencia en volatilidad
+  Conclusion = character(),
+  stringsAsFactors = FALSE
+)
+
+# Ejecutamos el test para cada activo
+for (activo in activos) {
+  # Recuperamos los residuos estandarizados (Z_t)
+  z_t <- residuos_std[, activo]
+  
+  # Test sobre Residuos (Lag 20 es estándar para datos diarios)
+  test_nivel <- Box.test(z_t, lag = 20, type = "Ljung-Box")
+  
+  # Test sobre Residuos al Cuadrado
+  test_cuadrados <- Box.test(z_t^2, lag = 20, type = "Ljung-Box")
+  #sacamos el p-valor
+  p_nivel <- test_nivel$p.value
+  p_cuad <- test_cuadrados$p.value
+  
+  status <- if(p_nivel > 0.05 & p_cuad > 0.05) "OK (Ruido Blanco)" else "Revisar Modelo"
+  
+  # Guardar fila
+  validacion_ruido <- rbind(validacion_ruido, data.frame(
+    Activo = activo,
+    LjungBox_Residuos_Pval = round(p_nivel, 4),
+    LjungBox_Cuadrados_Pval = round(p_cuad, 4),
+    Conclusion = status
+  ))
+}
+
+# Cambiamos los nombres de las columnas
+colnames(validacion_ruido) <- c(
+  "Activo", 
+  "P-valor (Indep. Lineal)",     
+  "P-valor (Indep. Volatilidad)",
+  "Conclusión"
+)
+
+# Imprimimos la tabla formateada
+knitr::kable(validacion_ruido, 
+             digits = 4, 
+             align = "c",
+             caption = "Validación de Ruido Blanco: Test de Ljung-Box sobre Residuos y Residuos al Cuadrado")
+```
+
+No rechazamos la hipótesis nula de independencia. Los residuos estandarizados se comportan como ruido blanco i.i.d., validando su uso para la construcción de la estructura de dependencia multivariante mediante cópulas.
+
+Una vez validados los residuos estandarizados ($Z_t$), tenemos datos que son independientes y siguen una distribución Normal (según BIC y AIC).
+
+Sin embargo, los algoritmos de Cópulas no trabajan con residuos brutos, sino que requieren que los datos estén expresados en una escala de probabilidad uniforme, es decir, valores acotados estrictamente entre **0 y 1**.
+
+Para lograr esto, aplicamos la **Transformación de Probabilidad Integral (PIT)**. Matemáticamente, esto implica aplicar la Función de Distribución Acumulada (CDF) a cada residuo. Dado que nuestro modelo seleccionó la distribución Normal, usamos la función $\Phi$ (Normal Estándar):
+
+$U_{t} = \Phi(Z_{t})$
+
+El resultado será una nueva matriz de datos $U$ (pseudo-observaciones) que utilizaremos para construir el árbol de dependencia (Vine Copula).
+
+```{r}
+# Creamos una matriz con el mismo tamaño que nuestros residuos
+# Aquí guardaremos los datos transformados
+U_datos <- matrix(NA, nrow = nrow(residuos_std), ncol = ncol(residuos_std))
+colnames(U_datos) <- colnames(residuos_std)
+
+# Hacemos la transformación columna por columna
+for(i in 1:ncol(residuos_std)){
+  
+  # convierte el residuo en probabilidad 
+  U_datos[,i] <- pnorm(residuos_std[,i], mean = 0, sd = 1)
+}
+
+# Miramos los primeros datos para asegurar que están entre 0 y 1
+head(U_datos)
+```
+
+```{r}
+# Para confirmar que los datos están bien distribuidos uniformemente.
+par(mfrow=c(2,2)) 
+for(i in 1:4){
+  hist(U_datos[,i], 
+       main = colnames(U_datos)[i], 
+       xlab = "Probabilidad U", 
+       col = "lightblue", 
+       breaks = 20)
+}
+par(mfrow=c(1,1)) 
+```
+
+Como se puede apreciar, los histogramas muestran un comportamiento **uniforme** a lo largo del intervalo $[0, 1]$. No se observan concentraciones significativas de datos en ninguna región específica ni patrones sistemáticos.
+
+Los datos transformados ($U$) satisfacen la propiedad $U \sim U[0,1]$. Al haber eliminado la dinámica marginal, cualquier patrón que encontremos en el siguiente paso será atribuible exclusivamente a la **estructura de dependencia** entre los activos.
+
+# Fase II: Modelización de la Estructura de Dependencia Multivariante
+
+### 1. Introducción y Planteamiento Metodológico
+
+Una vez modeladas las distribuciones marginales y verificado que los residuos son independientes (i.i.d.), entramos en la fase crítica del trabajo: la caracterización de la estructura de dependencia conjunta entre los activos.
+
+Dado que ya conocemos las marginales $F_i(x_i)$, podemos reconstruir la distribución conjunta multivariante $H$ mediante una función cópula $C$:
+
+$H(x_1, \dots, x_d) = C(F_1(x_1), \dots, F_d(x_d)) = C(u_1, \dots, u_d)$
+
+Donde las variables $u_i$ son las **pseudo-observaciones** (datos escalados a 0-1)que hemos obtenido en la fase anterior.
+
+Modelar la dependencia en dimensiones altas ($d \ge 4$) es complejo debido a la falta de flexibilidad de las cópulas multivariantes estándar, que imponen el mismo tipo de dependencia entre todos los pares, cosa que no queremos ya que la relación entre dos tecnológicas no tiene por qué ser igual que la relación entre un banco y una petrolera. Para superar esto, adoptamos la metodología de **Vine Copulas (Cópulas Vine)**.
+
+Esta técnica se basa en una construcción jerárquica que descompone la densidad multivariante en una cascada de cópulas bivariadas condicionadas. Esto nos otorga una flexibilidad superior, permitiéndonos modelar, por ejemplo, dependencia de cola fuerte entre AAPL y MSFT, pero independencia entre MSFT y XOM, todo dentro del mismo modelo global.
+
+### 2. Análisis Exploratorio de las Pseudo-Observaciones
+
+Antes de estimar la estructura del árbol (Vine), es fundamental realizar un análisis exploratorio de las variables transformadas $U \in [0,1]^4$.
+
+Estas variables ya han sido "destiladas" de sus características individuales (media, volatilidad, curtosis ). Por tanto, cualquier patrón visible en sus gráficos de dispersión o cualquier correlación medible entre ellas responde única y exclusivamente a su **estructura de dependencia**.
+
+A continuación, visualizamos la matriz de dispersión de pares y calculamos la **Tau de Kendall** empírica. Buscamos identificar visualmente:
+
+1.  **Fuerza de la asociación:** Valores altos de Tau indicarán las parejas que probablemente formarán la base (Árbol 1) de nuestra estructura Vine.
+
+2.  **Formas de dependencia:** Nubes de puntos con formas agudas en las esquinas (diagonal inferior izquierda o superior derecha) sugerirán el uso de familias de cópulas no gaussianas (como Clayton, Gumbel o rotadas) para capturar riesgos de cola asimétricos.
+
+```{r}
+library(PerformanceAnalytics) 
+library(VineCopula)
+
+chart.Correlation(U_datos, 
+                  histogram = TRUE, 
+                  method = "kendall", 
+                  pch = 20, 
+                  main = "Dependencia Pura entre Activos (Pseudo-Observaciones)")
+
+# Matriz Numérica Exacta (Tau de Kendall)
+
+matriz_tau <- cor(U_datos, method = "kendall")
+
+print("--- Matriz de Tau de Kendall Empírica ---")
+print(round(matriz_tau, 3))
+```
+
+La matriz de correlación de rangos (Tau de Kendall) calculada sobre las pseudo-observaciones revela una **estructura de dependencia heterogénea**, lo cual justifica plenamente el uso de una metodología flexible como la R-Vine.
+
+Observamos claramente dos clústeres de dependencia sectorial:
+
+1\. **Bloque Tecnológico:** AAPL y MSFT muestran la dependencia más fuerte del sistema ($\tau = 0.451$), sugiriendo un factor de riesgo común específico del sector tecnológico.
+
+2\. **Bloque "Economía Tradicional":** JPM (Bancario) y XOM (Energético) presentan una asociación moderada-alta ($\tau = 0.297$), probablemente vinculada a factores macroeconómicos cíclicos (tipos de interés e inflación) que afectan a ambos sectores.
+
+Por otro lado, la relación entre MSFT y XOM es prácticamente nula ($\tau = 0.068$). Una cópula estándar (como la Gaussiana multivariante) tendría dificultades para modelar simultáneamente esa fuerte dependencia en el bloque tecnológico y la casi independencia entre tecnología y energía, ya que intentaría ajustar un modelo único para todos. La estructura Vine, sin embargo, podrá situar a MSFT y XOM en ramas distantes del árbol, modelando esta independencia condicional de forma natural.
+
+### 3. Selección y estimación de la estructura R-Vine.
+
+Tras analizar las pseudo-observaciones, procedemos a la construcción del modelo multivariante. Dado que no existe una teoría financiera a priori que imponga una estructura jerárquica rígida entre estos activos (como ocurriría en una cadena de suministro o un índice vs. sus componentes), descartamos imponer estructuras restrictivas como **C-Vine** o **D-Vine**.
+
+En su lugar, optamos por la especificación más general y flexible: la **R-Vine (Regular Vine)**.
+
+#### 3.1. Justificación Metodológica
+
+La elección de una estructura R-Vine se fundamenta en su capacidad para adaptarse a la topología real de los datos. A diferencia de las cópulas multivariantes estándar (que asumen el mismo tipo de dependencia para todos los pares) o las estructuras C/D-Vine (que asumen un nodo central o un orden secuencial), el modelo R-Vine permite:
+
+1.  **Flexibilidad Estructural:** La estructura del árbol se determina mediante datos, no por imposición, es decir, son los datos los que deciden. Utilizamos el algoritmo secuencial de **Dissmann**, que busca maximizar la suma de las dependencias absolutas (Tau de Kendall) en el primer nivel del árbol (Principio del Árbol de Expansión Máxima).
+
+2.  **Hibridación de Familias:** El modelo permite seleccionar una familia de cópula diferente para cada par de activos (arista) del árbol. Esto es crucial en nuestro caso, ya que esperamos una dependencia asimétrica (colas pesadas) en el sector tecnológico, pero quizás una dependencia gaussiana o débil en otros pares.
+
+3.  **Parsimonia:** La selección de cada cópula bivariada se realiza minimizando el **Criterio de Información de Akaike (AIC)**, asegurando que solo se introducen parámetros de complejidad (como asimetría o colas) cuando los datos lo justifican estrictamente.
+
+De esta forma, dejamos que el algoritmo "aprenda" la estructura de dependencia condicional que mejor explica la realidad conjunta de AAPL, MSFT, JPM y XOM.
+
+```{r}
+library(VineCopula)
+
+modelo_final <- RVineStructureSelect(
+  data = U_datos,       # pseudo-observaciones
+  type = 0,             # Estructura libre
+  selectioncrit = "AIC",
+  progress = TRUE      
+)
+
+print("RESUMEN TÉCNICO DEL MODELO")
+# Muestra la tabla con las familias elegidas y los parámetros
+summary(modelo_final)
+
+# Este gráfico muestra las dependencias más fuertes
+
+par(mfrow=c(1,1)) 
+plot(modelo_final, 
+     tree = 1, 
+     type = 2, 
+     edge.labels = "family-tau")
+legend("bottomright", 
+       legend = c("Nodos: Activos", "Aristas: Familia (Tau)"), 
+       bty = "n", cex = 0.8)
+```
+
+El algoritmo de selección determina que la estructura óptima para modelar la dependencia entre los cuatro activos es una **D-Vine (Drawable Vine)**. Esto implica que las variables se ordenan en una secuencia o cadena lógica de dependencias condicionadas.
+
+La secuencia identificada es: MSFT$\leftrightarrow$ AAPL $\leftrightarrow$ JPM $\leftrightarrow$ XOM.
+
+Esta topología puede tener la siguiente interpretación económica:
+
+**Cluster Tecnológico:** La cadena comienza con la fuerte relación entre las dos tecnológicas.
+
+**Transmisión de Riesgos:** AAPL actúa como nodo conector hacia el sector financiero (JPM), y este último sirve de enlace con la economía real/energética (XOM). Esto explica por qué la dependencia directa entre los extremos (MSFT y XOM) es prácticamente nula; su relación es indirecta y se diluye a través de la cadena.
+
+La tabla de resultados revela la predominancia de familias no gaussianas, justificando el uso de esta metodología frente a modelos tradicionales:
+
+1.  **Par AAPL-MSFT (Tech):** Se ajusta una cópula **Survival BB8 (SBB8)** con $\tau = 0.49$. La familia BB8 rotada 180º (Survival) se caracteriza por presentar dependencia asimétrica concentrada en la **cola inferior**. Esto indica que el riesgo de caídas simultáneas es significativamente mayor que la probabilidad de subida conjunta, lo cual ya vimos al inicio del análisis.
+2.  **Par AAPL-JPM (Nexo Tech-Banco):** También seleccionó una **Survival BB8**, sugiriendo que el contagio entre el sector tecnológico y el financiero se produce principalmente en escenarios bajistas (crisis).
+3.  **Par JPM-XOM (Banco-Energía):** Se ajusta una cópula **t-Student** ($\tau = 0.30$) con bajos grados de libertad. Esto denota una dependencia simétrica pero con **dependencia de cola** en ambos extremos ($\lambda_{L} = \lambda_{U} = 0.06$), típica de sectores cíclicos que reaccionan conjuntamente a las subidas y bajadas, movidos por variables macroeconómicas como hemos visto antes (inflación, tipo de interés..).
+
+El modelo Vine ha logrado capturar exitosamente tres fenómenos que una correlación lineal ignoraría: la estructura de transmisión en cadena, la asimetría del riesgo en el sector tecnológico (miedo a las caídas) y la dependencia de cola entre sectores tradicionales.
+
+### 4. Validación y comparativa de modelos.
+
+Para justificar la complejidad del modelo Vine estimado es necesario demostrar que proporciona un ajuste estadísticamente superior a los modelos benchmark tradicionales.
+
+Dado que el objetivo es determinar si la sofisticación del modelo R-Vine (con estructura D-Vine y familias asimétricas) aporta una mejora real frente a una especificación más simple, comparamos nuestro modelo estimado contra una **Cópula Gaussiana Multivariante**.
+
+Al tratarse de modelos **no anidados** (es decir, no estamos comparando una versión simple contra una compleja de la misma familia, sino 2 arquitecturas estructuralmente distintas), no es posible utilizar los tests de razón de verosimilitud (LRT) convencionales. Por ello, recurrimos al **Test de Vuong**
+
+Fundamento del Test:
+
+Este test utiliza la Divergencia de Kullback-Leibler, calcula la 'distancia' de cada modelo respecto a la verdadera distribución generadora de los datos. Es decir, el test actúa como un juez que decide cuál de los 2 competidores describe mejor la realidad
+
+Las hipótesis se plantean de la siguiente forma:
+
+-   **Hipótesis Nula (**$H_0$): Ambos modelos son equivalentes en su capacidad explicativa.
+
+-   **Hipótesis Alternativa (**$H_1$): Uno de los dos modelos se aproxima más a la realidad que el otro.
+
+Regla de Decisión:
+
+El test arroja un estadístico $Z$ que sigue una distribución Normal estándar asintótica:
+
+-   Si $Z > 1.96$: Rechazamos $H_0$ a favor de nuestro modelo R-Vine (es significativamente mejor).
+
+-   Si $Z < -1.96$: Rechazamos $H_0$ a favor del modelo Gaussiano (nuestro modelo es peor o innecesariamente complejo).
+
+-   Si $-1.96 \le Z \le 1.96$: No hay evidencia suficiente para distinguir entre ambos modelos (en cuyo caso, por parsimonia, se preferiría el Gaussiano).
+
+Este test es una prueba para confirmar si la inclusión de asimetría y dependencia de cola justifica la complejidad matemática añadida al modelo.
+
+```{r}
+library(VineCopula)
+
+# Ajustamos el modelo  Cópula Gaussiana
+# Forzamos a que todas las familias sean tipo 1 = Gaussiana
+modelo_gaussiano <- RVineStructureSelect(
+  data = U_datos, 
+  type = 0,
+  familyset = c(1),
+  progress = FALSE
+)
+# Compara si la diferencia es estadísticamente significativa
+test_vuong <- RVineVuongTest(U_datos, modelo_final, modelo_gaussiano)
+
+cat("Estadístico de Vuong:", round(test_vuong$statistic, 4), "\n")
+cat("P-valor:", round(test_vuong$p.value, 6), "\n")
+```
+
+El estadístico $Z = 6.6751$ se sitúa muy por encima del valor crítico de $1.96$ (nivel de confianza del 95%) e incluso del $2.58$ (nivel del 99%). Esto constituye una evidencia estadística para rechazar la Hipótesis Nula.
+
+Concluimos que el **modelo R-Vine propuesto es estrictamente superior** al modelo Gaussiano en términos de ajuste y capacidad explicativa (Kullback-Leibler). Este resultado confirma que las características complejas identificadas (la estructura de dependencia en cadena (D-Vine), la asimetría en el bloque tecnológico y las colas pesadas entre sectores) son rasgos estructurales reales de los datos y no ruido matemático.
+
+En términos económicos, esto implica que un gestor de riesgos que utilizara una cópula gaussiana tradicional estaría **subestimando el peligro**, mientras que nuestro modelo R-Vine cuantifica correctamente dicho peligro.
+
+### 5. Aplicaciones Prácticas y Simulación de Escenarios
+
+Una vez validada la superioridad estadística del modelo R-Vine mediante el Test de Vuong, el siguiente paso lógico es su explotación para la gestión de riesgos y la toma de decisiones. El objetivo fundamental de ajustar una cópula no es solo describir el pasado, sino construir un **generador de escenarios futuros** que respete la compleja estructura de dependencia observada.
+
+#### 5.1. Utilidad del Modelo: Simulación de Monte Carlo
+
+El modelo estimado actúa como un "gemelo digital" del comportamiento conjunto de los activos. A diferencia de las simulaciones tradicionales (basadas en correlación lineal), nuestro modelo permite realizar **Simulaciones de Monte Carlo** que incorporan:
+
+1.  **Asimetría:** Captura el hecho de que las correlaciones aumentan en momentos de pánico.
+
+2.  **Dependencia de Cola:** Genera escenarios extremos conjuntos (crashes simultáneos) con la frecuencia correcta, evitando la subestimación del riesgo típica de los modelos gaussianos.
+
+Esto nos permite someter a una cartera teórica a pruebas de estrés y calcular probabilidades de eventos conjuntos que no han ocurrido aún en la muestra histórica, pero que son estadísticamente posibles.
+
+#### 5.2. Batería de Pruebas Finales
+
+Para confirmar la capacidad predictiva del modelo en términos de riesgo, realizaremos dos pruebas finales sobre datos simulados ($N=10,000$ escenarios):
+
+**Validación Visual:** Comparamos la geometría de las nubes de puntos reales frente a las simuladas. Buscamos replicar las formas de "gota" o las concentraciones en las esquinas que denotan dependencia de cola.
+
+```{r}
+# GENERACIÓN DE ESCENARIOS (MONTE CARLO)
+set.seed(123) 
+n_sim <- 10000
+simulacion_u <- RVineSim(n_sim, modelo_final)
+colnames(simulacion_u) <- colnames(U_datos)
+
+# Vamos a pintar TODOS contra TODOS.
+# Izquierda: Realidad. Derecha: Nuestro Modelo.
+
+par(mfrow=c(1,2))
+
+pairs(U_datos, pch=".", gap=0, main="Datos REALES (Histórico)", 
+      col=rgb(0,0,1,0.5), labels = colnames(U_datos))
+
+pairs(simulacion_u, pch=".", gap=0, main="Datos SIMULADOS (Modelo Vine)", 
+      col=rgb(1,0,0,0.5), labels = colnames(U_datos))
+```
+
+El modelo simulado reproduce las diferentes morfologías de las nubes de puntos. Se observa claramente la distinción entre pares de alta dependencia (AAPL-MSFT) y pares de baja dependencia o independencia (MSFT-XOM).
+
+Es especialmente notable el ajuste en el par **AAPL-MSFT**. En los datos reales se observa una concentración aguda de observaciones en el cuadrante inferior izquierdo (0,0), denotando un alto riesgo de caídas simultáneas. La simulación (gracias a la cópula Survival BB8) replica esta "punta" de dependencia extrema, evitando la subestimación de riesgos que cometería una cópula gaussiana simétrica.
+
+El modelo respeta la falta de correlación entre los extremos de la cadena D-Vine (**MSFT y XOM)**. La nube de puntos simulada mantiene la forma dispersa y sin patrón direccional observada en la realidad, validando que la estructura de árbol ha aislado correctamente las dependencias condicionales.
+
+El modelo R-Vine actúa como un generador de escenarios robusto, capaz de crear "futuros posibles" que respetan las complejas interacciones no lineales y los riesgos de cola del mercado real.
+
+**Prueba de Consistencia en Colas:** Calculamos la probabilidad empírica de un evento de estrés conjunto en los datos reales y verificaremos si el modelo simulado replica esa probabilidad con precisión.
+
+Específicamente, calculamos la probabilidad conjunta de que pares de activos clave **AAPL-MSFT** sufran pérdidas extremas al mismo tiempo (rendimientos inferiores al cuantil 5%). El objetivo es confirmar que la probabilidad de crisis estimada por nuestra simulación se aproxima a la frecuencia real de estos eventos en la historia reciente del mercado
+
+```{r}
+# Definimos "Crisis": Ambos activos caen por debajo del 5% (cuantil 0.05)
+umbral_crisis <- 0.05 
+
+# Probabilidad en los datos REALES
+p_real <- mean(U_datos[,"AAPL"] < umbral_crisis & U_datos[,"MSFT"] < umbral_crisis)
+
+# Probabilidad en la SIMULACIÓN
+p_sim <- mean(simulacion_u[,"AAPL"] < umbral_crisis & simulacion_u[,"MSFT"] < umbral_crisis)
+
+print("RESULTADOS DEL CRASH TEST (Validación de Riesgo de Cola) ")
+cat("Definición de evento: AAPL y MSFT caen simultáneamente bajo el cuantil 5%.\n")
+cat("Probabilidad Histórica Real:   ", round(p_real * 100, 3), "%\n")
+cat("Probabilidad Estimada (Vine):  ", round(p_sim * 100, 3), "%\n")
+```
+
+Los resultados de la prueba de estrés para el par AAPL-MSFT revelan hallazgos fundamentales sobre la prudencia y utilidad del modelo:
+
+**Captura de Dependencia Extrema:** Bajo el supuesto de independencia, la probabilidad teórica de este evento conjunto sería del **0.25%** ($0.05 \times 0.05$). Nuestro modelo R-Vine estima una probabilidad del **1.52%**, lo que supone multiplicar por seis el riesgo estimado. Esto demuestra que la estructura Vine (específicamente la cópula Survival BB8) está capturando eficazmente la fuerte dependencia de cola.
+
+**Sesgo Conservador:** Se observa una subestimación respecto a la frecuencia histórica (**2.54%**). Esta desviación es atribuible al filtrado **gjrGARCH**, que al absorber eficazmente los clústeres de volatilidad y normalizar los residuos, suaviza ligeramente los eventos más extremos de la muestra histórica bruta.
+
+Aunque el modelo presenta un sesgo conservador, proporciona una señal de alerta temprana mucho más realista que los modelos tradicionales. Mientras un modelo gaussiano estándar o de independencia ignoraría el peligro (prediciendo probabilidades cercanas al 0.25-0.5%), el modelo Vine alerta de un riesgo significativo (\>1.5%).
+
+El último ejercicio consiste en simular un escenario de estrés diferente, definido como un colapso en la cotización de **Apple (AAPL)** (rendimiento inferior a su cuantil 5%), y medir cómo varía la pérdida esperada del resto de activos (**MSFT, JPM, XOM**) en comparación con un escenario de normalidad.
+
+**Metodología:**
+
+1.  Transformación de las simulaciones uniformes a puntuaciones Z (Desviaciones Estándar) para normalizar las escalas.
+
+2.  Cálculo de la pérdida esperada condicional (**CoVaR**) de cada activo dado el evento de crisis en AAPL. Es decir, no miramos cuanto pierde Microsoft un día normal, sino cuánto pierde dado que Apple se está desplomando.
+
+3.  Cálculo del diferencial ($\Delta$CoVaR). Restamos la pérdida normal a la pérdida en crisis. El resultado nos dice cuántas desviaciones estándar adicionales ($\sigma$) pierde cada activo por culpa exclusiva del contagio.
+
+Hipótesis a validar:
+
+Si la estructura D-Vine (Cadena: $MSFT \leftrightarrow AAPL \leftrightarrow JPM \leftrightarrow XOM$) es correcta, esperamos observar un contagio severo en el nodo adyacente (MSFT), moderado en el nodo intermedio (JPM) y menor en el nodo distante (XOM), confirmando la capacidad del modelo para identificar canales de transmisión de riesgo.
+
+```{r}
+library(ggplot2)
+
+# Preparación de datos simulados (en Z-scores)
+simulacion_z <- qnorm(simulacion_u) 
+
+# Definición del Escenario de Estrés (Crash de AAPL < 5%)
+umbral_estres <- qnorm(0.05) 
+indices_crisis_aapl <- which(simulacion_z[,"AAPL"] < umbral_estres)
+
+# Cálculo del Contagio
+contagio <- data.frame(Activo = character(), 
+                       Aumento_Riesgo_Sigma = numeric(),
+                       stringsAsFactors=FALSE)
+
+otros_activos <- setdiff(colnames(simulacion_z), "AAPL")
+
+for(activo in otros_activos){
+  # Z promedio normal 
+  z_normal <- mean(simulacion_z[,activo])
+  
+  # Z promedio en crisis
+  z_crisis <- mean(simulacion_z[indices_crisis_aapl, activo])
+  
+  # Diferencia absoluta en Sigmas
+  diferencia_sigma <- abs(z_crisis) - abs(z_normal)
+  
+  contagio <- rbind(contagio, data.frame(
+    Activo = activo,
+    Aumento_Riesgo_Sigma = round(diferencia_sigma, 2)
+  ))
+}
+print("RESULTADOS DEL ANÁLISIS DE CONTAGIO (Delta-CoVaR)") 
+print(contagio)
+```
+
+```{r}
+# Visualización
+
+ggplot(contagio, aes(x=reorder(Activo, Aumento_Riesgo_Sigma), y=Aumento_Riesgo_Sigma, fill=Aumento_Riesgo_Sigma)) +
+  geom_bar(stat="identity") +
+  coord_flip() + # Barras horizontales
+  theme_minimal() +
+  
+#colores segun el riesgo
+  scale_fill_gradient(low = "#ffaaaa", high = "#8b0000") +
+  
+  labs(title = "Efecto Contagio: Sensibilidad ante un colapso de AAPL",
+       subtitle = "Incremento de la pérdida esperada (medida en Desviaciones Estándar)",
+       y = "Aumento del Riesgo (+ Sigmas)",
+       x = "Activo Contagiado") +
+  
+  # Etiquetas de texto con el valor
+  geom_text(aes(label=paste0("+", Aumento_Riesgo_Sigma, " \u03c3")), 
+            hjust=-0.2, fontface="bold", color="black") +
+            
+  theme(legend.position = "none") +
+  
+  ylim(0, max(contagio$Aumento_Riesgo_Sigma) * 1.2)
+```
+
+Como era previsible por su posición adyacente en el primer árbol del Vine y su pertenencia al mismo sector, Microsoft sufre el mayor impacto. Su pérdida esperada aumenta en **+1.26 desviaciones estándar**. Esto indica que, en días de pánico tecnológico, MSFT deja de comportarse según su media histórica y se ve arrastrada violentamente por la caída de AAPL.
+
+El sector financiero actúa como nodo intermedio. El contagio es significativo (**+0.84** $\sigma$), lo que refleja el aumento general de la aversión al riesgo en el mercado (riesgo sistémico), pero es notablemente inferior al impacto sufrido por el sector tecnológico.
+
+El sector energético, situado en el extremo opuesto de la cadena de dependencia ($MSFT \leftrightarrow AAPL \leftrightarrow JPM \leftrightarrow XOM$), muestra el menor incremento de riesgo (**+0.58** $\sigma$). Aunque no es inmune al pánico de mercado, su distancia estructural le permite amortiguar gran parte del choque inicial, confirmando su valor como activo diversificador en esta cartera específica.
+
+## Conclusiones Finales
+
+El desarrollo de este caso práctico ha permitido demostrar la superioridad de la modelización mediante **Cópulas Vine** frente a los enfoques tradicionales para la gestión de riesgos en carteras multi-activo. A través de un proceso de filtrado, selección de estructura y validación estadística, se han alcanzado las siguientes conclusiones:
+
+1.  **Más allá de la Normalidad:** El análisis preliminar y el ajuste GARCH confirmaron que los rendimientos financieros violan sistemáticamente los supuestos de normalidad e independencia temporal. El uso de modelos **gjrGARCH(1,1)** resultó indispensable para aislar las innovaciones (ruido blanco) y evitar resultados espurios en la modelización de dependencia.
+
+2.  **La Estructura es una Cadena (D-Vine):** A diferencia de la creencia habitual de que "todo depende del mercado" (estructura de un solo factor), los datos revelaron una estructura de dependencia secuencial tipo **D-Vine**. El riesgo fluye a través de una cadena de transmisión clara: Tecnología$\rightarrow$ Finanzas $\rightarrow$ Economía Real (Energía). Identificar esta topología es crítico para entender cómo se propagan las crisis.
+
+3.  **El Riesgo es Asimétrico:** La selección automática de familias de cópulas (predominio de **Survival BB8** y **t-Student**) demostró que los activos tienen una "dependencia de cola" mucho mayor en las caídas que en las subidas. Un modelo gaussiano tradicional habría subestimado la probabilidad de pérdidas conjuntas.
+
+4.  **Validación Robusta:**
+
+    -   El **Test de Vuong** ($Z = 6.67$) confirmó que el modelo Vine propuesto aporta una mejora estadística significativa respecto al benchmark Gaussiano.
+
+    -   La **Simulación de Monte Carlo** demostró que el modelo es capaz de replicar la morfología de los datos reales y predecir con mayor exactitud la probabilidad de eventos extremos.
+
+5.  **Implicaciones para la Gestión:** El análisis final de contagio ($\Delta$CoVaR) cuantificó que un colapso en Apple impacta el doble a Microsoft que a Exxon Mobil.
+
+En definitiva, este trabajo ilustra cómo la integración de la teoría de cópulas con el análisis de series temporales permite construir "gemelos digitales" del mercado más realistas, prudentes y eficaces para la toma de decisiones financieras en entornos de alta incertidumbre.

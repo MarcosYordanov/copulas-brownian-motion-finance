@@ -1,0 +1,15 @@
+# R
+.Rhistory
+.Rproj.user/
+.RData
+*.Rproj
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Datos sin usar
+stock_returns.csv
+
+# Enunciado (no se sube)
+MD_TrabajoFinal.pdf
